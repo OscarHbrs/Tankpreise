@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tankpreise</string>
+    <string name="api_key_message">Die Preise kommen von der Markttransparenzstelle (MTS-K) über Tankerkönig. Dafür brauchst du einen kostenlosen API-Key – über „Key anfordern“ bekommst du ihn per Mail.</string>
+    <string name="attribution">Preise: MTS-K via Tankerkönig (CC BY 4.0) · Karte: © OpenStreetMap-Mitwirkende</string>
+</resources>
