@@ -27,4 +27,4 @@ den aktuellen Kartenausschnitt nach (ab Zoomstufe 9) und cacht ihn 5 Minuten.
 ## Quellen & Lizenzen
 
 - Preisdaten: MTS-K via Tankerkönig, CC BY 4.0
-- Karte: © OpenStreetMap-Mitwirkende (osmdroid)
+- Karte: OpenFreeMap (MapLibre), © OpenMapTiles, © OpenStreetMap-Mitwirkende

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Tankpreise" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#7BD88F</item>
+        <item name="colorOnPrimary">#00391A</item>
+        <item name="colorSecondaryContainer">#1E4D2B</item>
+        <item name="colorOnSecondaryContainer">#C8E6C9</item>
+    </style>
+</resources>

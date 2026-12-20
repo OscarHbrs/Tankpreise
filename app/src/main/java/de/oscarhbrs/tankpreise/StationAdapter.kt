@@ -8,7 +8,7 @@ import android.widget.ImageView
 import android.widget.TextView
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.RecyclerView
-import org.osmdroid.util.GeoPoint
+import org.maplibre.android.geometry.LatLng
 
 class StationAdapter(
     private val fuel: Fuel,
@@ -17,11 +17,11 @@ class StationAdapter(
 ) : RecyclerView.Adapter<StationAdapter.Holder>() {
 
     private var items: List<Station> = emptyList()
-    private var origin: GeoPoint? = null
+    private var origin: LatLng? = null
     private var min = 0.0
     private var max = 0.0
 
-    fun submit(list: List<Station>, origin: GeoPoint?) {
+    fun submit(list: List<Station>, origin: LatLng?) {
         items = list
         this.origin = origin
         val prices = list.filter { it.isOpen }.mapNotNull { it.price(fuel) }
@@ -51,7 +51,7 @@ class StationAdapter(
         holder.price.setTextColor(PriceColors.textColorFor(bg))
         holder.title.text = s.title
 
-        val distance = origin?.let { Format.distance(it.distanceToAsDouble(GeoPoint(s.lat, s.lng))) }
+        val distance = origin?.let { Format.distance(it.distanceTo(LatLng(s.lat, s.lng))) }
         holder.subtitle.text = listOfNotNull(
             s.address.ifBlank { null },
             distance,

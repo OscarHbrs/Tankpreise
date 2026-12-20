@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="open_green">#81C784</color>
+    <color name="closed_red">#EF9A9A</color>
+</resources>

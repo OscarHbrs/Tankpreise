@@ -6,6 +6,8 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
@@ -33,6 +35,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.floatingactionbutton.FloatingActionButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
@@ -40,33 +43,40 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.osmdroid.config.Configuration
-import org.osmdroid.events.DelayedMapListener
-import org.osmdroid.events.MapEventsReceiver
-import org.osmdroid.events.MapListener
-import org.osmdroid.events.ScrollEvent
-import org.osmdroid.events.ZoomEvent
-import org.osmdroid.tileprovider.tilesource.TileSourceFactory
-import org.osmdroid.util.GeoPoint
-import org.osmdroid.views.CustomZoomButtonsController
-import org.osmdroid.views.MapView
-import org.osmdroid.views.overlay.FolderOverlay
-import org.osmdroid.views.overlay.MapEventsOverlay
-import org.osmdroid.views.overlay.Marker
-import org.osmdroid.views.overlay.mylocation.GpsMyLocationProvider
-import org.osmdroid.views.overlay.mylocation.MyLocationNewOverlay
+import org.maplibre.android.MapLibre
+import org.maplibre.android.camera.CameraPosition
+import org.maplibre.android.camera.CameraUpdateFactory
+import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.location.LocationComponentActivationOptions
+import org.maplibre.android.location.modes.CameraMode
+import org.maplibre.android.location.modes.RenderMode
+import org.maplibre.android.maps.MapLibreMap
+import org.maplibre.android.maps.MapView
+import org.maplibre.android.maps.Style
+import org.maplibre.android.style.expressions.Expression
+import org.maplibre.android.style.layers.Property
+import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.SymbolLayer
+import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.geojson.Feature
+import org.maplibre.geojson.FeatureCollection
+import org.maplibre.geojson.Point
 import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
 
-    private data class LoadedArea(val center: GeoPoint, val radiusKm: Double, val time: Long)
+    private data class LoadedArea(val center: LatLng, val radiusKm: Double, val time: Long)
 
     private lateinit var prefs: Prefs
     private lateinit var favorites: Favorites
     private lateinit var iconFactory: MarkerIconFactory
     private val api = TankerkoenigApi()
 
-    private lateinit var map: MapView
+    private lateinit var mapView: MapView
+    private var map: MapLibreMap? = null
+    private var style: Style? = null
+    private val addedImages = HashSet<String>()
+
     private lateinit var fuelGroup: MaterialButtonToggleGroup
     private lateinit var openChip: Chip
     private lateinit var statusText: TextView
@@ -78,9 +88,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cardFavorite: ImageButton
     private lateinit var priceViews: Map<Fuel, TextView>
 
-    private val markerFolder = FolderOverlay()
-    private var locationOverlay: MyLocationNewOverlay? = null
-
     private val stations = LinkedHashMap<String, Station>()
     private val loadedAreas = mutableListOf<LoadedArea>()
     private var loadJob: Job? = null
@@ -88,6 +95,7 @@ class MainActivity : AppCompatActivity() {
     private var fuel = Fuel.E5
     private var onlyOpen = false
     private var lastError: String? = null
+    private var centerOnLocationWhenReady = false
 
     private val locationPermission =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
@@ -100,10 +108,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Configuration.getInstance().apply {
-            load(applicationContext, getSharedPreferences("osmdroid", MODE_PRIVATE))
-            userAgentValue = packageName
-        }
+        MapLibre.getInstance(applicationContext)
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
 
@@ -115,36 +120,62 @@ class MainActivity : AppCompatActivity() {
 
         bindViews()
         setupInsets()
-        setupMap()
         setupControls()
+
+        mapView = findViewById(R.id.map)
+        mapView.onCreate(savedInstanceState)
+        mapView.getMapAsync { m -> setupMap(m) }
 
         if (prefs.apiKey.isBlank()) showApiKeyDialog()
 
         if (hasLocationPermission()) {
-            enableLocation(centerNow = !prefs.hasSavedCamera)
+            centerOnLocationWhenReady = !prefs.hasSavedCamera
         } else if (!prefs.hasSavedCamera) {
             requestLocationPermission()
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        mapView.onStart()
+    }
+
     override fun onResume() {
         super.onResume()
-        map.onResume()
-        if (hasLocationPermission()) locationOverlay?.enableMyLocation()
+        mapView.onResume()
     }
 
     override fun onPause() {
         super.onPause()
-        map.onPause()
-        locationOverlay?.disableMyLocation()
-        val c = map.mapCenter
-        prefs.saveCamera(c.latitude, c.longitude, map.zoomLevelDouble)
+        mapView.onPause()
+        val cam = map?.cameraPosition
+        val target = cam?.target
+        if (cam != null && target != null) prefs.saveCamera(target.latitude, target.longitude, cam.zoom)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        mapView.onStop()
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        mapView.onLowMemory()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        mapView.onDestroy()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        mapView.onSaveInstanceState(outState)
     }
 
     // ---------------------------------------------------------------- Setup
 
     private fun bindViews() {
-        map = findViewById(R.id.map)
         fuelGroup = findViewById(R.id.fuel_group)
         openChip = findViewById(R.id.chip_open)
         statusText = findViewById(R.id.status_text)
@@ -174,41 +205,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupMap() {
-        map.setTileSource(TileSourceFactory.MAPNIK)
-        map.setMultiTouchControls(true)
-        map.setTilesScaledToDpi(true)
-        map.zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
-        map.setMinZoomLevel(5.0)
-        map.setMaxZoomLevel(19.0)
+    private fun isDarkMode(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
-        // Tippen auf freie Kartenfläche schließt die Detailkarte
-        map.overlays.add(MapEventsOverlay(object : MapEventsReceiver {
-            override fun singleTapConfirmedHelper(p: GeoPoint?): Boolean {
-                hideCard()
-                return true
-            }
+    private fun setupMap(m: MapLibreMap) {
+        map = m
+        m.uiSettings.isLogoEnabled = false
+        m.uiSettings.isAttributionEnabled = false
+        m.uiSettings.isRotateGesturesEnabled = false
+        m.uiSettings.isTiltGesturesEnabled = false
+        m.uiSettings.isCompassEnabled = false
+        m.setMinZoomPreference(4.0)
+        m.setMaxZoomPreference(19.0)
 
-            override fun longPressHelper(p: GeoPoint?): Boolean = false
-        }))
-        map.overlays.add(markerFolder)
+        m.cameraPosition = CameraPosition.Builder()
+            .target(LatLng(prefs.cameraLat, prefs.cameraLng))
+            .zoom(prefs.cameraZoom)
+            .build()
 
-        map.controller.setZoom(prefs.cameraZoom)
-        map.controller.setCenter(GeoPoint(prefs.cameraLat, prefs.cameraLng))
+        m.addOnCameraIdleListener { onCameraIdle() }
+        m.addOnMapClickListener { point -> onMapClick(point) }
 
-        map.addMapListener(DelayedMapListener(object : MapListener {
-            override fun onScroll(event: ScrollEvent?): Boolean {
-                onCameraIdle()
-                return false
-            }
-
-            override fun onZoom(event: ZoomEvent?): Boolean {
-                onCameraIdle()
-                return false
-            }
-        }, 600))
-
-        map.addOnFirstLayoutListener { _, _, _, _, _ -> onCameraIdle() }
+        val styleUrl = if (isDarkMode()) STYLE_DARK else STYLE_LIGHT
+        m.setStyle(Style.Builder().fromUri(styleUrl)) { loaded ->
+            style = loaded
+            addedImages.clear()
+            loaded.addSource(GeoJsonSource(SOURCE_ID))
+            loaded.addLayer(
+                SymbolLayer(LAYER_ID, SOURCE_ID).withProperties(
+                    PropertyFactory.iconImage(Expression.get("icon")),
+                    PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
+                    PropertyFactory.iconAllowOverlap(true),
+                    PropertyFactory.iconIgnorePlacement(true),
+                    PropertyFactory.symbolSortKey(Expression.get("sort"))
+                )
+            )
+            if (hasLocationPermission()) enableLocation(centerNow = centerOnLocationWhenReady)
+            onCameraIdle()
+        }
     }
 
     private fun setupControls() {
@@ -268,24 +302,26 @@ class MainActivity : AppCompatActivity() {
         maybeLoad()
     }
 
+    private fun currentZoom(): Double = map?.cameraPosition?.zoom ?: 0.0
+
     private fun maybeLoad(force: Boolean = false) {
+        val m = map ?: return
         val key = prefs.apiKey
         if (key.isBlank()) {
             statusText.text = "Kein API-Key – tippe oben auf den Schlüssel"
             return
         }
-        if (map.zoomLevelDouble < MIN_LOAD_ZOOM) return
+        if (currentZoom() < MIN_LOAD_ZOOM) return
 
-        val c = map.mapCenter
-        val center = GeoPoint(c.latitude, c.longitude)
-        val bb = map.boundingBox
-        val neededKm = center.distanceToAsDouble(GeoPoint(bb.latNorth, bb.lonEast)) / 1000.0
+        val center = m.cameraPosition.target ?: return
+        val bounds = m.projection.visibleRegion.latLngBounds
+        val neededKm = center.distanceTo(LatLng(bounds.latitudeNorth, bounds.longitudeEast)) / 1000.0
         val radius = neededKm.coerceIn(1.0, MAX_RADIUS_KM)
 
         val now = SystemClock.elapsedRealtime()
         loadedAreas.removeAll { now - it.time > CACHE_MS }
         val alreadyLoaded = loadedAreas.any {
-            it.center.distanceToAsDouble(center) / 1000.0 + radius <= it.radiusKm + 0.05
+            it.center.distanceTo(center) / 1000.0 + radius <= it.radiusKm + 0.05
         }
         if (alreadyLoaded && !force) return
 
@@ -310,57 +346,70 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun visibleStations(): List<Station> {
-        val bb = map.boundingBox
-        return stations.values.filter { bb.contains(it.lat, it.lng) && (!onlyOpen || it.isOpen) }
+        val m = map ?: return emptyList()
+        val bounds = m.projection.visibleRegion.latLngBounds
+        return stations.values.filter {
+            bounds.contains(LatLng(it.lat, it.lng)) && (!onlyOpen || it.isOpen)
+        }
     }
 
     // ---------------------------------------------------------------- Karte
 
     private fun refreshMarkers() {
+        val loadedStyle = style ?: return
         val visible = visibleStations()
         val prices = visible.filter { it.isOpen }.mapNotNull { it.price(fuel) }
         val min = prices.minOrNull()
         val max = prices.maxOrNull()
 
-        markerFolder.items.clear()
-
-        // Teure zuerst zeichnen, damit günstige (und die ausgewählte) obenauf liegen
+        // Günstige (und die ausgewählte) Tankstelle sollen oben liegen
         val shown = visible
             .sortedBy { it.price(fuel) ?: Double.MAX_VALUE }
             .take(MAX_MARKERS)
-            .reversed()
-            .sortedBy { it.id == selected?.id }
 
-        for (s in shown) {
+        val features = ArrayList<Feature>(shown.size)
+        shown.forEachIndexed { index, s ->
             val p = s.price(fuel)
             val color = if (p == null || !s.isOpen || min == null || max == null) {
                 PriceColors.GREY
             } else {
                 PriceColors.color(p, min, max)
             }
-            val marker = Marker(map)
-            marker.position = GeoPoint(s.lat, s.lng)
-            marker.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-            marker.icon = iconFactory.create(
-                Format.price(p), color, favorites.isFavorite(s.id), s.id == selected?.id
-            )
-            marker.setOnMarkerClickListener { _, _ ->
-                showCard(s)
-                true
-            }
-            markerFolder.add(marker)
+            val isSelected = s.id == selected?.id
+            val (imageName, bitmap) = iconFactory.get(Format.price(p), color, favorites.isFavorite(s.id), isSelected)
+            if (addedImages.add(imageName)) loadedStyle.addImage(imageName, bitmap)
+
+            val feature = Feature.fromGeometry(Point.fromLngLat(s.lng, s.lat))
+            feature.addStringProperty("id", s.id)
+            feature.addStringProperty("icon", imageName)
+            feature.addNumberProperty("sort", if (isSelected) 100_000 else shown.size - index)
+            features.add(feature)
         }
-        map.invalidate()
+        loadedStyle.getSourceAs<GeoJsonSource>(SOURCE_ID)?.setGeoJson(FeatureCollection.fromFeatures(features))
 
         statusText.text = when {
             prefs.apiKey.isBlank() -> "Kein API-Key – tippe oben auf den Schlüssel"
-            visible.isEmpty() && map.zoomLevelDouble < MIN_LOAD_ZOOM -> "Reinzoomen, um Preise zu laden"
+            visible.isEmpty() && currentZoom() < MIN_LOAD_ZOOM -> "Reinzoomen, um Preise zu laden"
             visible.isEmpty() && lastError != null -> "Fehler: $lastError"
             visible.isEmpty() -> "Keine Tankstellen im Ausschnitt"
             min != null && max != null ->
                 "${visible.size} Tankstellen · ${Format.price(min)} – ${Format.price(max)} €"
             else -> "${visible.size} Tankstellen · keine ${fuel.label}-Preise"
         }
+    }
+
+    private fun onMapClick(point: LatLng): Boolean {
+        val m = map ?: return false
+        val screen = m.projection.toScreenLocation(point)
+        val slop = 8f * resources.displayMetrics.density
+        val hits = m.queryRenderedFeatures(
+            RectF(screen.x - slop, screen.y - slop, screen.x + slop, screen.y + slop),
+            LAYER_ID
+        )
+        val id = hits.firstOrNull()?.getStringProperty("id")
+        val station = id?.let { stations[it] }
+        if (station != null) showCard(station) else hideCard()
+        return true
     }
 
     // ---------------------------------------------------------------- Detailkarte
@@ -378,10 +427,7 @@ class MainActivity : AppCompatActivity() {
             view.alpha = if (active) 1f else 0.55f
         }
 
-        val myLocation = locationOverlay?.myLocation
-        val distance = myLocation?.let {
-            Format.distance(GeoPoint(it.latitude, it.longitude).distanceToAsDouble(GeoPoint(s.lat, s.lng)))
-        }
+        val distance = myLocation()?.let { Format.distance(it.distanceTo(LatLng(s.lat, s.lng))) }
         cardStatus.text = listOfNotNull(
             if (s.isOpen) "Geöffnet" else "Geschlossen",
             distance?.let { "$it entfernt" }
@@ -405,7 +451,8 @@ class MainActivity : AppCompatActivity() {
     private fun updateFavoriteButton(s: Station) {
         val fav = favorites.isFavorite(s.id)
         cardFavorite.setImageResource(if (fav) R.drawable.ic_star else R.drawable.ic_star_border)
-        cardFavorite.imageTintList = ColorStateList.valueOf(if (fav) PriceColors.GOLD else ICON_GREY)
+        val normal = MaterialColors.getColor(cardFavorite, com.google.android.material.R.attr.colorOnSurfaceVariant)
+        cardFavorite.imageTintList = ColorStateList.valueOf(if (fav) PriceColors.GOLD else normal)
     }
 
     private fun startNavigation(s: Station) {
@@ -438,7 +485,9 @@ class MainActivity : AppCompatActivity() {
         val adapter = StationAdapter(fuel, { favorites.isFavorite(it) }) { s ->
             dialog.dismiss()
             if (!stations.containsKey(s.id)) stations[s.id] = s
-            map.controller.animateTo(GeoPoint(s.lat, s.lng), max(map.zoomLevelDouble, 14.0), 600L)
+            map?.animateCamera(
+                CameraUpdateFactory.newLatLngZoom(LatLng(s.lat, s.lng), max(currentZoom(), 14.0)), 600
+            )
             showCard(s)
         }
         recycler.layoutManager = LinearLayoutManager(this)
@@ -500,11 +549,7 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun currentOrigin(): GeoPoint {
-        locationOverlay?.myLocation?.let { return GeoPoint(it.latitude, it.longitude) }
-        val c = map.mapCenter
-        return GeoPoint(c.latitude, c.longitude)
-    }
+    private fun currentOrigin(): LatLng? = myLocation() ?: map?.cameraPosition?.target
 
     // ---------------------------------------------------------------- API-Key
 
@@ -555,25 +600,43 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun myLocation(): LatLng? {
+        val m = map ?: return null
+        val lc = m.locationComponent
+        if (!lc.isLocationComponentActivated) return null
+        val loc = try {
+            lc.lastKnownLocation
+        } catch (e: SecurityException) {
+            null
+        } ?: return null
+        return LatLng(loc.latitude, loc.longitude)
+    }
+
     @SuppressLint("MissingPermission")
     private fun enableLocation(centerNow: Boolean) {
-        val overlay = locationOverlay ?: MyLocationNewOverlay(GpsMyLocationProvider(this), map).also {
-            locationOverlay = it
-            map.overlays.add(it)
+        val m = map
+        val loadedStyle = style
+        if (m == null || loadedStyle == null) {
+            // Karte noch nicht fertig geladen – wird im Style-Callback nachgeholt
+            centerOnLocationWhenReady = centerOnLocationWhenReady || centerNow
+            return
         }
-        overlay.enableMyLocation()
-        if (!centerNow) return
-
-        val loc = overlay.myLocation
-        if (loc != null) {
-            map.controller.animateTo(loc, max(map.zoomLevelDouble, 13.0), 800L)
-        } else {
-            toast("Standort wird gesucht …")
-            overlay.runOnFirstFix {
-                runOnUiThread {
-                    overlay.myLocation?.let { map.controller.animateTo(it, max(map.zoomLevelDouble, 13.0), 800L) }
-                }
-            }
+        val lc = m.locationComponent
+        if (!lc.isLocationComponentActivated) {
+            lc.activateLocationComponent(
+                LocationComponentActivationOptions.builder(this, loadedStyle)
+                    .useDefaultLocationEngine(true)
+                    .build()
+            )
+        }
+        lc.isLocationComponentEnabled = true
+        lc.renderMode = RenderMode.NORMAL
+        if (centerNow) {
+            centerOnLocationWhenReady = false
+            // Folgt dem Standort, bis man die Karte selbst verschiebt
+            lc.cameraMode = CameraMode.TRACKING
+            lc.zoomWhileTracking(max(currentZoom(), 13.5))
+            if (lc.lastKnownLocation == null) toast("Standort wird gesucht …")
         }
     }
 
@@ -585,6 +648,9 @@ class MainActivity : AppCompatActivity() {
         private const val CACHE_MS = 5 * 60 * 1000L
         private const val MAX_MARKERS = 400
         private const val KEY_URL = "https://onboarding.tankerkoenig.de"
-        private val ICON_GREY = android.graphics.Color.rgb(73, 69, 79)
+        private const val SOURCE_ID = "stations"
+        private const val LAYER_ID = "stations-layer"
+        private const val STYLE_LIGHT = "https://tiles.openfreemap.org/styles/positron"
+        private const val STYLE_DARK = "https://tiles.openfreemap.org/styles/dark"
     }
 }

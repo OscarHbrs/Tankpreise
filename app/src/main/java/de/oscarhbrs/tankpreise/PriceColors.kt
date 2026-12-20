@@ -8,7 +8,6 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.graphics.drawable.BitmapDrawable
 import androidx.core.graphics.ColorUtils
 
 object PriceColors {
@@ -38,13 +37,14 @@ class MarkerIconFactory(private val res: Resources) {
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
-    fun create(text: String, background: Int, favorite: Boolean, selected: Boolean): BitmapDrawable {
-        val key = "$text|$background|$favorite|$selected"
+    /** Liefert einen eindeutigen Bildnamen und das passende Bitmap für die Karte. */
+    fun get(text: String, background: Int, favorite: Boolean, selected: Boolean): Pair<String, Bitmap> {
+        val key = "price_${text}_${Integer.toHexString(background)}_${favorite}_$selected"
         val bitmap = cache[key] ?: draw(text, background, favorite, selected).also {
-            if (cache.size > 600) cache.clear()
+            if (cache.size > 800) cache.clear()
             cache[key] = it
         }
-        return BitmapDrawable(res, bitmap)
+        return key to bitmap
     }
 
     private fun draw(text: String, background: Int, favorite: Boolean, selected: Boolean): Bitmap {
@@ -63,6 +63,7 @@ class MarkerIconFactory(private val res: Resources) {
         val h = (bodyH + pointer + 2 * margin).toInt() + 1
 
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bitmap.density = res.displayMetrics.densityDpi
         val canvas = Canvas(bitmap)
 
         val body = Path().apply {
