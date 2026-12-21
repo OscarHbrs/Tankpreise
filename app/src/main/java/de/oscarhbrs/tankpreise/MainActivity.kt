@@ -11,7 +11,6 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
-import android.os.SystemClock
 import android.text.InputType
 import android.view.View
 import android.widget.EditText
@@ -40,8 +39,10 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.floatingactionbutton.FloatingActionButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
@@ -61,15 +62,15 @@ import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.Point
+import java.util.Calendar
 import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
 
-    private data class LoadedArea(val center: LatLng, val radiusKm: Double, val time: Long)
-
     private lateinit var prefs: Prefs
     private lateinit var favorites: Favorites
     private lateinit var iconFactory: MarkerIconFactory
+    private lateinit var cache: StationCache
     private val api = TankerkoenigApi()
 
     private lateinit var mapView: MapView
@@ -91,6 +92,7 @@ class MainActivity : AppCompatActivity() {
     private val stations = LinkedHashMap<String, Station>()
     private val loadedAreas = mutableListOf<LoadedArea>()
     private var loadJob: Job? = null
+    private var waitJob: Job? = null
     private var selected: Station? = null
     private var fuel = Fuel.E5
     private var onlyOpen = false
@@ -115,6 +117,8 @@ class MainActivity : AppCompatActivity() {
         prefs = Prefs(this)
         favorites = Favorites(this)
         iconFactory = MarkerIconFactory(resources)
+        cache = StationCache(this)
+        restoreCache()
         fuel = prefs.fuel
         onlyOpen = prefs.onlyOpen
 
@@ -304,6 +308,30 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentZoom(): Double = map?.cameraPosition?.zoom ?: 0.0
 
+    /** Gecachte Daten sind 10 Minuten gültig – und nach 12 Uhr nicht mehr, wenn sie von vorher stammen. */
+    private fun isFresh(area: LoadedArea, now: Long): Boolean {
+        if (now - area.time > CACHE_MS) return false
+        val noon = Calendar.getInstance().apply {
+            timeInMillis = now
+            set(Calendar.HOUR_OF_DAY, 12)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        return !(area.time < noon && now >= noon)
+    }
+
+    private fun restoreCache() {
+        val (cachedStations, cachedAreas) = cache.load()
+        val now = System.currentTimeMillis()
+        val fresh = cachedAreas.filter { isFresh(it, now) }
+        loadedAreas.addAll(fresh)
+        // Nur Tankstellen behalten, deren Preise noch aktuell sind
+        cachedStations.filter { s ->
+            fresh.any { a -> LatLng(a.lat, a.lng).distanceTo(LatLng(s.lat, s.lng)) / 1000.0 <= a.radiusKm + 0.5 }
+        }.forEach { stations[it.id] = it }
+    }
+
     private fun maybeLoad(force: Boolean = false) {
         val m = map ?: return
         val key = prefs.apiKey
@@ -312,27 +340,47 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (currentZoom() < MIN_LOAD_ZOOM) return
+        if (loadJob?.isActive == true) return // läuft schon, danach wird neu geprüft
 
         val center = m.cameraPosition.target ?: return
         val bounds = m.projection.visibleRegion.latLngBounds
-        val neededKm = center.distanceTo(LatLng(bounds.latitudeNorth, bounds.longitudeEast)) / 1000.0
-        val radius = neededKm.coerceIn(1.0, MAX_RADIUS_KM)
+        val neededKm = (center.distanceTo(LatLng(bounds.latitudeNorth, bounds.longitudeEast)) / 1000.0)
+            .coerceAtMost(MAX_RADIUS_KM)
 
-        val now = SystemClock.elapsedRealtime()
-        loadedAreas.removeAll { now - it.time > CACHE_MS }
-        val alreadyLoaded = loadedAreas.any {
-            it.center.distanceTo(center) / 1000.0 + radius <= it.radiusKm + 0.05
+        val now = System.currentTimeMillis()
+        loadedAreas.removeAll { !isFresh(it, now) }
+        val covered = loadedAreas.any {
+            LatLng(it.lat, it.lng).distanceTo(center) / 1000.0 + neededKm <= it.radiusKm + 0.05
         }
-        if (alreadyLoaded && !force) return
+        if (covered && !force) return
 
-        loadJob?.cancel()
+        // Höchstens eine Abfrage pro Minute (Vorgabe von Tankerkönig)
+        val wait = prefs.lastRequestTime + MIN_REQUEST_INTERVAL_MS - now
+        if (wait > 0) {
+            waitJob?.cancel()
+            statusText.text = "Nächste Abfrage in ${(wait + 999) / 1000} s …"
+            waitJob = lifecycleScope.launch {
+                delay(wait)
+                maybeLoad(force)
+            }
+            return
+        }
+        waitJob?.cancel()
+        prefs.lastRequestTime = now
+
+        // Immer den vollen Umkreis von 25 km laden, damit Verschieben in der Nähe nichts neu abfragt
         loadJob = lifecycleScope.launch {
             progress.isVisible = true
+            var success = false
             try {
-                val result = api.list(center.latitude, center.longitude, radius, key)
+                val result = api.list(center.latitude, center.longitude, MAX_RADIUS_KM, key)
                 result.forEach { stations[it.id] = it }
-                loadedAreas.add(LoadedArea(center, radius, SystemClock.elapsedRealtime()))
+                loadedAreas.add(LoadedArea(center.latitude, center.longitude, MAX_RADIUS_KM, System.currentTimeMillis()))
                 lastError = null
+                success = true
+                val snapshotStations = stations.values.toList()
+                val snapshotAreas = loadedAreas.toList()
+                withContext(Dispatchers.IO) { cache.save(snapshotStations, snapshotAreas) }
                 refreshMarkers()
             } catch (e: CancellationException) {
                 throw e
@@ -340,8 +388,10 @@ class MainActivity : AppCompatActivity() {
                 lastError = e.message ?: "Keine Verbindung"
                 statusText.text = "Fehler: $lastError"
             } finally {
-                if (isActive) progress.isVisible = false
+                progress.isVisible = false
             }
+            // Falls die Karte inzwischen woandershin verschoben wurde
+            if (success) mapView.post { maybeLoad() }
         }
     }
 
@@ -645,7 +695,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val MIN_LOAD_ZOOM = 9.0
         private const val MAX_RADIUS_KM = 25.0
-        private const val CACHE_MS = 5 * 60 * 1000L
+        private const val CACHE_MS = 10 * 60 * 1000L
+        private const val MIN_REQUEST_INTERVAL_MS = 60 * 1000L
         private const val MAX_MARKERS = 400
         private const val KEY_URL = "https://onboarding.tankerkoenig.de"
         private const val SOURCE_ID = "stations"
